@@ -30,6 +30,10 @@ const MethodChannel _transferServiceChannel = MethodChannel(
   'nas_phone/transfer_service',
 );
 
+const MethodChannel _musicServiceChannel = MethodChannel(
+  'nas_phone/music_service',
+);
+
 class _PickedFolderEntry {
   const _PickedFolderEntry({
     required this.index,
@@ -13134,6 +13138,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
   _PlaybackMode _mode = _PlaybackMode.repeatAll;
   bool _handlingCompletion = false;
   DateTime? _lastTrackSwitchAt;
+  String? _keepAliveTrackName;
 
   final GlobalKey _currentCardKey = GlobalKey();
   final GlobalKey _lyricsHoleKey = GlobalKey();
@@ -13167,6 +13172,40 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
   bool get isActive => _isPlaying || _isPreparing;
 
   String get currentPath => _currentTrack.path;
+
+  /// 播放期间启用 Android 前台服务，切到后台或锁屏时保持进程不被回收。
+  void _syncPlaybackKeepAlive() {
+    if (!Platform.isAndroid) {
+      return;
+    }
+    if (_isPreparing) {
+      return; // 切歌/缓冲期间保持现状，避免通知栏闪烁
+    }
+    final text = _isPlaying && _error == null ? _currentName : null;
+    if (text == _keepAliveTrackName) {
+      return;
+    }
+    if (text == null) {
+      _stopPlaybackKeepAlive();
+      return;
+    }
+    _keepAliveTrackName = text;
+    unawaited(
+      _musicServiceChannel
+          .invokeMethod<void>('start', {'text': text})
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _stopPlaybackKeepAlive() {
+    if (!Platform.isAndroid || _keepAliveTrackName == null) {
+      return;
+    }
+    _keepAliveTrackName = null;
+    unawaited(
+      _musicServiceChannel.invokeMethod<void>('stop').catchError((Object _) {}),
+    );
+  }
 
   Uri _rawUriFor(_AudioTrack track) => widget.baseUri.replace(
     path: '/api/filebrowser/raw${_encodeResourcePath(track.path)}',
@@ -13226,6 +13265,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
       setState(() {
         _isPlaying = state.playing;
       });
+      _syncPlaybackKeepAlive();
     });
 
     if (widget.resourcePath.isNotEmpty) {
@@ -13736,6 +13776,8 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
     }
     if (autoplay) {
       await _player.play();
+    } else {
+      _syncPlaybackKeepAlive();
     }
   }
 
@@ -13968,6 +14010,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
         _isPreparing = false;
         _error = _describeAudioError(error, fallback: '音频加载失败，请稍后重试。');
       });
+      _syncPlaybackKeepAlive();
       return false;
     }
   }
@@ -14052,6 +14095,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
           fallback: '音频转码播放失败，请稍后重试。',
         );
       });
+      _syncPlaybackKeepAlive();
       return false;
     }
   }
@@ -14197,6 +14241,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
       setState(() {
         _error = '音频播放失败，请稍后重试。';
       });
+      _syncPlaybackKeepAlive();
     }
   }
 
@@ -14609,6 +14654,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
   @override
   void dispose() {
     _cancelSettle();
+    _stopPlaybackKeepAlive();
     _positionSubscription?.cancel();
     _durationSubscription?.cancel();
     _playerStateSubscription?.cancel();

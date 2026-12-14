@@ -20,6 +20,7 @@ class MainActivity : FlutterActivity() {
 		private const val CHANNEL = "nas_phone/system_open"
 		private const val FOLDER_CHANNEL = "nas_phone/folder_upload"
 		private const val TRANSFER_CHANNEL = "nas_phone/transfer_service"
+		private const val MUSIC_CHANNEL = "nas_phone/music_service"
 		private const val REQ_PICK_FOLDER = 0x4E41
 		private const val REQ_NOTIFICATION = 0x4E42
 	}
@@ -98,6 +99,26 @@ class MainActivity : FlutterActivity() {
 				}
 				"stop" -> {
 					TransferService.stop(this)
+					result.success(null)
+				}
+				else -> result.notImplemented()
+			}
+		}
+
+		MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MUSIC_CHANNEL).setMethodCallHandler { call, result ->
+			when (call.method) {
+				"start" -> {
+					val text = call.argument<String>("text") ?: "正在播放"
+					requestNotificationPermissionIfNeeded()
+					try {
+						MusicPlaybackService.start(this, text)
+						result.success(null)
+					} catch (e: Exception) {
+						result.error("service_failed", e.message, null)
+					}
+				}
+				"stop" -> {
+					MusicPlaybackService.stop(this)
 					result.success(null)
 				}
 				else -> result.notImplemented()
