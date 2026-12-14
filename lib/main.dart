@@ -44,7 +44,40 @@ class _PickedFolderEntry {
   final bool isDir;
 }
 
-enum EntryMenuAction { delete, move, rename, compress, download, share }
+enum EntryMenuAction {
+  delete,
+  move,
+  rename,
+  compress,
+  download,
+  share,
+  setMusicWallpaper,
+  clearMusicWallpaper,
+}
+
+const String _kMusicWallpaperPrefsKey = 'music_wallpaper_path_v1';
+
+Future<String?> _readMusicWallpaperPath() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final path = prefs.getString(_kMusicWallpaperPrefsKey);
+    return path == null || path.isEmpty ? null : path;
+  } catch (_) {
+    return null;
+  }
+}
+
+(EntryMenuAction, String)? _wallpaperAction(
+  FileBrowserEntry entry,
+  String? currentPath,
+) {
+  if (!entry.isPreviewableImage) {
+    return null;
+  }
+  return currentPath == entry.path
+      ? (EntryMenuAction.clearMusicWallpaper, '清除音乐壁纸')
+      : (EntryMenuAction.setMusicWallpaper, '设为音乐壁纸');
+}
 
 const String _kPrivateDirName = '.private';
 
@@ -233,8 +266,40 @@ const List<FileCategoryShortcut> _fileCategoryShortcuts = [
   ),
 ];
 
-class NasPhoneApp extends StatelessWidget {
+class NasPhoneApp extends StatefulWidget {
   const NasPhoneApp({super.key});
+
+  @override
+  State<NasPhoneApp> createState() => _NasPhoneAppState();
+}
+
+class _NasPhoneAppState extends State<NasPhoneApp>
+    with WidgetsBindingObserver {
+  bool _appCanHandlePop = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 早于根 Navigator 注册，系统返回才能先交给播放页处理。
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Future<bool> didPopRoute() async =>
+      _playerDockKey.currentState?.handleSystemBack() ?? false;
+
+  // 播放页不在根路由栈上，框架会认为“不能处理返回”而把返回键交给系统（直接退出应用）。
+  // 播放页展开时必须上报“框架处理返回”，引擎才会把返回键转给 Dart。
+  void _syncBackHandling() {
+    final expanded = _playerDockKey.currentState?.isExpanded ?? false;
+    SystemNavigator.setFrameworkHandlesBack(_appCanHandlePop || expanded);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -250,8 +315,302 @@ class NasPhoneApp extends StatelessWidget {
         colorScheme: colorScheme,
         scaffoldBackgroundColor: const Color(0xFFF3F7F6),
         useMaterial3: true,
+        // 默认的 PredictiveBack 过渡会让底层路由自己抢走返回手势（播放页收不到返回）。
+        pageTransitionsTheme: const PageTransitionsTheme(
+          builders: {
+            TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
+            TargetPlatform.windows: ZoomPageTransitionsBuilder(),
+            TargetPlatform.linux: ZoomPageTransitionsBuilder(),
+          },
+        ),
+      ),
+      onNavigationNotification: (notification) {
+        _appCanHandlePop = notification.canHandlePop;
+        _syncBackHandling();
+        return true;
+      },
+      builder: (context, child) => Stack(
+        children: [
+          ?child,
+          Positioned.fill(
+            child: _PlayerDock(
+              key: _playerDockKey,
+              onExpansionChanged: _syncBackHandling,
+            ),
+          ),
+        ],
       ),
       home: const NasHomePage(),
+    );
+  }
+}
+
+final GlobalKey<_PlayerDockState> _playerDockKey = GlobalKey<_PlayerDockState>();
+
+class _PlayerLaunch {
+  const _PlayerLaunch({
+    required this.title,
+    required this.audioUri,
+    required this.authToken,
+    required this.authHeaders,
+    required this.baseUri,
+    required this.resourcePath,
+    required this.directoryPath,
+    this.libraryMode = false,
+  });
+
+  final String title;
+  final Uri audioUri;
+  final String authToken;
+  final Future<Map<String, String>> Function() authHeaders;
+  final Uri baseUri;
+  final String resourcePath;
+  final String directoryPath;
+  final bool libraryMode;
+}
+
+/// 音乐播放器宿主：在所有页面之上全屏显示播放页；
+/// 返回时如果仍在播放就收成悬浮球，拖到顶部红区松手停止并关闭。
+class _PlayerDock extends StatefulWidget {
+  const _PlayerDock({required this.onExpansionChanged, super.key});
+
+  final VoidCallback onExpansionChanged;
+
+  @override
+  State<_PlayerDock> createState() => _PlayerDockState();
+}
+
+class _PlayerDockState extends State<_PlayerDock> {
+  static const double _ballSize = 56;
+  static const double _deleteZoneHeight = 120;
+
+  GlobalKey<_AudioPreviewPageState>? _pageKey;
+  _PlayerLaunch? _launch;
+  Widget? _hosted;
+  bool _expanded = false;
+  Offset? _ballPosition;
+  bool _draggingBall = false;
+  bool _overDeleteZone = false;
+
+  bool get hasSession => _hosted != null;
+
+  bool get isExpanded => _expanded;
+
+  /// 系统返回：播放页展开时先收起播放页，其余情况交还给应用。
+  bool handleSystemBack() {
+    if (_hosted == null || !_expanded) {
+      return false;
+    }
+    _collapse();
+    return true;
+  }
+
+  void open(_PlayerLaunch launch) {
+    final current = _pageKey?.currentState;
+    if (current != null && current.currentPath == launch.resourcePath) {
+      expand();
+      return;
+    }
+    final pageKey = GlobalKey<_AudioPreviewPageState>();
+    _pageKey = pageKey;
+    setState(() {
+      _launch = launch;
+      _expanded = true;
+      _hosted = AudioPreviewPage(
+        key: pageKey,
+        title: launch.title,
+        audioUri: launch.audioUri,
+        authToken: launch.authToken,
+        authHeaders: launch.authHeaders,
+        baseUri: launch.baseUri,
+        resourcePath: launch.resourcePath,
+        directoryPath: launch.directoryPath,
+        libraryMode: launch.libraryMode,
+        onBack: _collapse,
+      );
+    });
+    widget.onExpansionChanged();
+  }
+
+  void _collapse() {
+    if (!mounted || _launch == null) {
+      return;
+    }
+    final keepAlive = _pageKey?.currentState?.isActive ?? false;
+    setState(() {
+      _expanded = false;
+      if (!keepAlive) {
+        _launch = null;
+        _hosted = null;
+        _pageKey = null;
+      }
+    });
+    widget.onExpansionChanged();
+  }
+
+  void expand() {
+    setState(() {
+      _expanded = true;
+    });
+    widget.onExpansionChanged();
+  }
+
+  void _closePlayer() {
+    setState(() {
+      _launch = null;
+      _hosted = null;
+      _pageKey = null;
+      _expanded = false;
+      _draggingBall = false;
+      _overDeleteZone = false;
+    });
+    widget.onExpansionChanged();
+  }
+
+  void _finishBallDrag(Size size) {
+    if (!mounted) {
+      return;
+    }
+    if (_overDeleteZone) {
+      _closePlayer();
+      return;
+    }
+    final current = _ballPosition;
+    final targetX = current == null
+        ? size.width - _ballSize - 16
+        : (current.dx + _ballSize / 2 < size.width / 2
+              ? 12.0
+              : size.width - _ballSize - 12);
+    setState(() {
+      _draggingBall = false;
+      _overDeleteZone = false;
+      if (current != null) {
+        _ballPosition = Offset(targetX, current.dy);
+      }
+    });
+  }
+
+  Widget _buildBall(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final position =
+        _ballPosition ?? Offset(size.width - _ballSize - 16, size.height * 0.62);
+    final maxX = size.width - _ballSize;
+    final maxY = size.height - _ballSize;
+    return Positioned(
+      left: position.dx.clamp(0.0, maxX),
+      top: position.dy.clamp(0.0, maxY),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: expand,
+        onPanStart: (_) {
+          setState(() {
+            _ballPosition = position;
+            _draggingBall = true;
+          });
+        },
+        onPanUpdate: (details) {
+          final current = _ballPosition ?? position;
+          final next = Offset(
+            (current.dx + details.delta.dx).clamp(0.0, maxX),
+            (current.dy + details.delta.dy).clamp(0.0, maxY),
+          );
+          setState(() {
+            _ballPosition = next;
+            _overDeleteZone = next.dy + _ballSize / 2 < _deleteZoneHeight;
+          });
+        },
+        onPanEnd: (_) => _finishBallDrag(size),
+        onPanCancel: () => _finishBallDrag(size),
+        child: Container(
+          width: _ballSize,
+          height: _ballSize,
+          decoration: const BoxDecoration(
+            color: Color(0xFF0F766E),
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: Color(0x55000000),
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: const Icon(
+            Icons.music_note_rounded,
+            color: Colors.white,
+            size: 28,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDeleteZone(BuildContext context) {
+    final active = _overDeleteZone;
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: IgnorePointer(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: _deleteZoneHeight,
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFFDC2626) : const Color(0xCCEF4444),
+            borderRadius: const BorderRadius.vertical(
+              bottom: Radius.circular(28),
+            ),
+          ),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.delete_forever_rounded,
+                color: Colors.white,
+                size: 30,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                active ? '松手停止并关闭播放' : '拖到这里停止并关闭播放',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_hosted == null) {
+      return const IgnorePointer(child: SizedBox.expand());
+    }
+    return Stack(
+      children: [
+        Offstage(
+          offstage: !_expanded,
+          // 播放页自带 Navigator，它的返回能力不能影响应用自身的返回处理。
+          child: NotificationListener<NavigationNotification>(
+            onNotification: (_) => true,
+            child: Navigator(
+              key: ValueKey(_launch),
+              onGenerateRoute: (_) => PageRouteBuilder<void>(
+                transitionDuration: Duration.zero,
+                reverseTransitionDuration: Duration.zero,
+                pageBuilder: (_, _, _) => _hosted ?? const SizedBox.shrink(),
+              ),
+            ),
+          ),
+        ),
+        if (!_expanded) _buildBall(context),
+        if (_draggingBall) _buildDeleteZone(context),
+      ],
     );
   }
 }
@@ -299,6 +658,7 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
       _privacyUntil != null && DateTime.now().isBefore(_privacyUntil!);
   MainTab _selectedTab = MainTab.home;
   SpaceScope _selectedSpace = SpaceScope.personal;
+  String? _musicWallpaperPath;
 
   bool get _hasFileSession => _baseUri != null && _authToken != null;
 
@@ -308,6 +668,7 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     unawaited(_loadDeviceSecret());
     unawaited(_loadViewMode());
+    unawaited(_loadMusicWallpaper());
     // 异步恢复上次的登录/连接状态
     WidgetsBinding.instance.addPostFrameCallback((_) => _restoreAndAutoConnect());
   }
@@ -2135,6 +2496,10 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
         await _downloadEntry(entry);
       case EntryMenuAction.share:
         await _shareEntry(entry);
+      case EntryMenuAction.setMusicWallpaper:
+        await _setMusicWallpaper(entry);
+      case EntryMenuAction.clearMusicWallpaper:
+        await _clearMusicWallpaper();
     }
   }
 
@@ -2995,18 +3360,10 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
     }
 
     if (entry.isPreviewableAudio) {
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (context) => AudioPreviewPage(
-            title: entry.name,
-            audioUri: _buildRawDownloadUri(baseUri, entry.path),
-            authToken: token,
-            authHeaders: _buildNasAuthHeaders,
-            baseUri: baseUri,
-            resourcePath: entry.path,
-            directoryPath: _parentDirectoryPath(entry.path),
-          ),
-        ),
+      _openAudioPlayer(
+        title: entry.name,
+        resourcePath: entry.path,
+        directoryPath: _parentDirectoryPath(entry.path),
       );
       return;
     }
@@ -3816,6 +4173,41 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  Future<void> _loadMusicWallpaper() async {
+    final path = await _readMusicWallpaperPath();
+    if (path != null && mounted) {
+      setState(() => _musicWallpaperPath = path);
+    }
+  }
+
+  Future<void> _setMusicWallpaper(FileBrowserEntry entry) async {
+    setState(() => _musicWallpaperPath = entry.path);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kMusicWallpaperPrefsKey, entry.path);
+    } catch (_) {}
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已设为音乐播放器壁纸。')),
+    );
+  }
+
+  Future<void> _clearMusicWallpaper() async {
+    setState(() => _musicWallpaperPath = null);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kMusicWallpaperPrefsKey);
+    } catch (_) {}
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已恢复音乐播放器默认壁纸。')),
+    );
+  }
+
   Uri _buildVideoThumbUri(Uri baseUri, String resourcePath) {
     return baseUri.replace(
       path: '/api/video-thumb',
@@ -4023,6 +4415,12 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
                     value: EntryMenuAction.share,
                     child: Text('分享'),
                   ),
+                if (_wallpaperAction(entry, _musicWallpaperPath)
+                    case (final action, final label))
+                  PopupMenuItem<EntryMenuAction>(
+                    value: action,
+                    child: Text(label),
+                  ),
               ],
               icon: const Icon(Icons.more_horiz),
             ),
@@ -4057,6 +4455,9 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
                 (EntryMenuAction.download, '下载', Icons.download_outlined),
               if (!entry.isDir)
                 (EntryMenuAction.share, '分享', Icons.share_outlined),
+              if (_wallpaperAction(entry, _musicWallpaperPath)
+                  case (final action, final label))
+                (action, label, Icons.wallpaper),
               (EntryMenuAction.compress, '压缩', Icons.archive_outlined),
               (EntryMenuAction.move, '移动', Icons.drive_file_move_outline),
               (EntryMenuAction.rename, '重命名', Icons.drive_file_rename_outline),
@@ -4281,6 +4682,7 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
           buildSubtitle: _buildEntrySubtitle,
           onOpenEntry: _openEntry,
           onHandleEntryAction: _handleEntryAction,
+          currentMusicWallpaperPath: () => _musicWallpaperPath,
         ),
       ),
     );
@@ -4413,6 +4815,15 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
       );
       return;
     }
+    final dock = _playerDockKey.currentState;
+    if (dock == null) {
+      return;
+    }
+    // 已有播放会话（悬浮球或展开中）时直接回到原页面，不重建、不打断播放。
+    if (dock.hasSession) {
+      dock.expand();
+      return;
+    }
     final state = await _readMusicPlayerState(baseUri, token);
     if (!mounted) {
       return;
@@ -4422,18 +4833,36 @@ class _NasHomePageState extends State<NasHomePage> with WidgetsBindingObserver {
     final startTitle = savedTitle.trim().isNotEmpty
         ? savedTitle
         : (savedPath.isEmpty ? '音乐播放器' : savedPath.split('/').last);
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (context) => AudioPreviewPage(
-          title: startTitle,
-          audioUri: _buildRawDownloadUri(baseUri, savedPath),
-          authToken: token,
-          authHeaders: _buildNasAuthHeaders,
-          baseUri: baseUri,
-          resourcePath: savedPath,
-          directoryPath: _parentDirectoryPath(savedPath),
-          libraryMode: true,
-        ),
+    _openAudioPlayer(
+      title: startTitle,
+      resourcePath: savedPath,
+      directoryPath: _parentDirectoryPath(savedPath),
+      libraryMode: true,
+    );
+  }
+
+  void _openAudioPlayer({
+    required String title,
+    required String resourcePath,
+    required String directoryPath,
+    bool libraryMode = false,
+  }) {
+    final baseUri = _baseUri;
+    final token = _authToken;
+    final dock = _playerDockKey.currentState;
+    if (baseUri == null || token == null || dock == null) {
+      return;
+    }
+    dock.open(
+      _PlayerLaunch(
+        title: title,
+        audioUri: _buildRawDownloadUri(baseUri, resourcePath),
+        authToken: token,
+        authHeaders: _buildNasAuthHeaders,
+        baseUri: baseUri,
+        resourcePath: resourcePath,
+        directoryPath: directoryPath,
+        libraryMode: libraryMode,
       ),
     );
   }
@@ -8863,6 +9292,7 @@ class CategoryEntriesPage extends StatefulWidget {
     required this.buildSubtitle,
     required this.onOpenEntry,
     required this.onHandleEntryAction,
+    required this.currentMusicWallpaperPath,
     super.key,
   });
 
@@ -8875,6 +9305,7 @@ class CategoryEntriesPage extends StatefulWidget {
   final Future<void> Function(FileBrowserEntry entry) onOpenEntry;
   final Future<void> Function(FileBrowserEntry entry, EntryMenuAction action)
   onHandleEntryAction;
+  final String? Function() currentMusicWallpaperPath;
 
   @override
   State<CategoryEntriesPage> createState() => _CategoryEntriesPageState();
@@ -9086,6 +9517,15 @@ class _CategoryEntriesPageState extends State<CategoryEntriesPage> {
                                   const PopupMenuItem<EntryMenuAction>(
                                     value: EntryMenuAction.share,
                                     child: Text('分享'),
+                                  ),
+                                if (_wallpaperAction(
+                                      entry,
+                                      widget.currentMusicWallpaperPath(),
+                                    )
+                                    case (final action, final label))
+                                  PopupMenuItem<EntryMenuAction>(
+                                    value: action,
+                                    child: Text(label),
                                   ),
                               ],
                               icon: const Icon(Icons.more_horiz),
@@ -12646,6 +13086,7 @@ class AudioPreviewPage extends StatefulWidget {
     required this.baseUri,
     required this.resourcePath,
     required this.directoryPath,
+    required this.onBack,
     this.libraryMode = false,
     super.key,
   });
@@ -12660,6 +13101,7 @@ class AudioPreviewPage extends StatefulWidget {
 
   // 全盘音频作为播放列表，从音乐播放器入口进入时使用。
   final bool libraryMode;
+  final VoidCallback onBack;
 
   @override
   State<AudioPreviewPage> createState() => _AudioPreviewPageState();
@@ -12699,6 +13141,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
   double _screenHeight = 0;
   double _slotTop = 0;
   Rect? _lyricsHole;
+  String? _musicWallpaperPath;
   double _stackOffset = 0;
   bool _settling = false;
   bool _dragging = false;
@@ -12720,6 +13163,10 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
   }
 
   String get _currentName => _currentTrack.name;
+
+  bool get isActive => _isPlaying || _isPreparing;
+
+  String get currentPath => _currentTrack.path;
 
   Uri _rawUriFor(_AudioTrack track) => widget.baseUri.replace(
     path: '/api/filebrowser/raw${_encodeResourcePath(track.path)}',
@@ -12790,7 +13237,48 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
       _lyricsLoading = true;
     }
     unawaited(_loadPlaylist());
+    unawaited(_loadMusicWallpaper());
     WidgetsBinding.instance.addPostFrameCallback((_) => _measureCard());
+  }
+
+  Future<void> _loadMusicWallpaper() async {
+    final path = await _readMusicWallpaperPath();
+    if (path != null && mounted) {
+      setState(() => _musicWallpaperPath = path);
+    }
+  }
+
+  Widget _buildPlayerBackground() {
+    final fallback = Image.asset(
+      'assets/images/music_player_background_alt.png',
+      fit: BoxFit.cover,
+    );
+    final path = _musicWallpaperPath;
+    if (path == null || path.isEmpty) {
+      return fallback;
+    }
+    final uri = widget.baseUri.replace(
+      path: '/api/filebrowser/raw${_encodeResourcePath(path)}',
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        fallback,
+        Image.network(
+          uri.toString(),
+          fit: BoxFit.cover,
+          cacheWidth: 1280,
+          headers: {'X-Auth': widget.authToken},
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded || frame != null) {
+              return child;
+            }
+            return const SizedBox.shrink();
+          },
+          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+        ),
+      ],
+    );
   }
 
   Future<Map<String, String>> _nasHeaders() async {
@@ -14147,6 +14635,11 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: AppBar(
+        leading: IconButton(
+          tooltip: '返回',
+          icon: const Icon(Icons.arrow_back),
+          onPressed: widget.onBack,
+        ),
         title: const SizedBox.shrink(),
         backgroundColor: Colors.transparent,
         foregroundColor: Colors.white,
@@ -14156,10 +14649,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage>
       body: Stack(
         fit: StackFit.expand,
         children: [
-          Image.asset(
-            'assets/images/music_player_background_alt.png',
-            fit: BoxFit.cover,
-          ),
+          _buildPlayerBackground(),
           const DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
